@@ -7,13 +7,14 @@ type Callbacks = {
   onOrder: (order: Order) => void;
   onConnectionState: (state: ConnectionState) => void;
   onError: (error: string | null) => void;
+  onSubscriptionCount: (count: number) => void;
 };
 
 export function createOrderHub(hubUrl: string, callbacks: Callbacks) {
   const connection = new HubConnectionBuilder()
     .withUrl(hubUrl)
     .withAutomaticReconnect()
-    .configureLogging(LogLevel.Warning)
+    .configureLogging(LogLevel.None)
     .build();
 
   const joined = new Set<string>();
@@ -23,6 +24,11 @@ export function createOrderHub(hubUrl: string, callbacks: Callbacks) {
   let running = false;
   let pending = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function clearSubscriptions() {
+    joined.clear();
+    if (!stopped) callbacks.onSubscriptionCount(0);
+  }
 
   function clearRetry() {
     if (retryTimer !== undefined) {
@@ -54,7 +60,7 @@ export function createOrderHub(hubUrl: string, callbacks: Callbacks) {
         if (desired.size === 0) {
           clearRetry();
           await connection.stop();
-          joined.clear();
+          clearSubscriptions();
           if (!stopped) {
             callbacks.onConnectionState('idle');
             callbacks.onError(null);
@@ -76,6 +82,7 @@ export function createOrderHub(hubUrl: string, callbacks: Callbacks) {
           await connection.invoke('LeaveOrder', id);
           if (stopped || generation !== currentGeneration) break;
           joined.delete(id);
+          callbacks.onSubscriptionCount(joined.size);
         }
 
         for (const id of desired) {
@@ -85,6 +92,7 @@ export function createOrderHub(hubUrl: string, callbacks: Callbacks) {
             const snapshot = await connection.invoke<Order>('JoinOrder', id);
             if (stopped || generation !== currentGeneration) break;
             joined.add(id);
+            callbacks.onSubscriptionCount(joined.size);
             if (desired.has(id)) callbacks.onOrder(snapshot);
           } catch (error) {
             subscriptionError = error instanceof Error ? error.message : 'Could not join the order group.';
@@ -118,20 +126,20 @@ export function createOrderHub(hubUrl: string, callbacks: Callbacks) {
 
   connection.onreconnecting(() => {
     generation++;
-    joined.clear();
+    clearSubscriptions();
     if (!stopped) callbacks.onConnectionState('reconnecting');
   });
 
   connection.onreconnected(() => {
     // A new connection has no membership in the previous connection's groups.
     generation++;
-    joined.clear();
+    clearSubscriptions();
     requestSync();
   });
 
   connection.onclose(() => {
     generation++;
-    joined.clear();
+    clearSubscriptions();
     if (!stopped && desired.size > 0) {
       callbacks.onConnectionState('disconnected');
       retry();

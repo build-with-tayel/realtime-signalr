@@ -7,6 +7,7 @@ export function useOrderHub(orders: Order[], onOrderUpdated: (order: Order) => v
   const hub = useRef<ReturnType<typeof createOrderHub> | null>(null);
   const [connection, setConnection] = useState<ConnectionState>('idle');
   const [error, setError] = useState<string | null>(null);
+  const [subscriptionCount, setSubscriptionCount] = useState(0);
   const activeCount = orders.filter((order) => order.status !== 'Delivered').length;
 
   useEffect(() => {
@@ -14,6 +15,7 @@ export function useOrderHub(orders: Order[], onOrderUpdated: (order: Order) => v
       onOrder: onOrderUpdated,
       onConnectionState: setConnection,
       onError: setError,
+      onSubscriptionCount: setSubscriptionCount,
     });
     hub.current = client;
     return () => {
@@ -27,5 +29,5 @@ export function useOrderHub(orders: Order[], onOrderUpdated: (order: Order) => v
     hub.current?.setOrderIds(activeIds);
   }, [orders, onOrderUpdated]);
 
-  return { connection, error, activeCount };
+  return { connection, error, activeCount, subscriptionCount };
 }

@@ -1,0 +1,200 @@
+name: Pull request quality
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - staging
+      - prod
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-quality-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pull-request:
+    name: Pull request metadata
+    runs-on: ubuntu-latest
+    env:
+      PR_BASE: ${{ github.base_ref }}
+      PR_BODY: ${{ github.event.pull_request.body }}
+      PR_HEAD: ${{ github.head_ref }}
+      PR_TITLE: ${{ github.event.pull_request.title }}
+    steps:
+      - name: Check title and description
+        shell: bash
+        run: |
+          title_pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+'
+
+          if [[ ! "$PR_TITLE" =~ $title_pattern ]]; then
+            echo "PR title must follow Conventional Commits, for example: feat(api): add orders endpoint"
+            exit 1
+          fi
+
+          body_without_whitespace="${PR_BODY//[[:space:]]/}"
+          if (( ${#body_without_whitespace} < 20 )); then
+            echo "PR description must explain the change and its verification."
+            exit 1
+          fi
+
+      - name: Check promotion path
+        shell: bash
+        run: |
+          case "$PR_BASE" in
+            dev)
+              if [[ "$PR_HEAD" == "dev" || "$PR_HEAD" == "staging" || "$PR_HEAD" == "prod" || "$PR_HEAD" == "main" ]]; then
+                echo "Only feature branches can target dev."
+                exit 1
+              fi
+              ;;
+            staging)
+              if [[ "$PR_HEAD" != "dev" ]]; then
+                echo "Only dev can promote to staging."
+                exit 1
+              fi
+              ;;
+            prod)
+              if [[ "$PR_HEAD" != "staging" ]]; then
+                echo "Only staging can promote to prod."
+                exit 1
+              fi
+              ;;
+          esac
+
+  backend:
+    name: Backend quality and security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore apps/backend/OrderTracker.sln
+
+      - name: Verify formatting
+        run: dotnet format apps/backend/OrderTracker.sln --verify-no-changes --no-restore
+
+      - name: Build backend
+        run: dotnet build apps/backend/OrderTracker.sln --configuration Release --no-restore
+
+      - name: Test backend
+        run: dotnet test apps/backend/OrderTracker.sln --configuration Release --no-build
+
+      - name: Install Node.js for SignalR smoke test
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Smoke test SignalR API
+        shell: bash
+        run: |
+          ASPNETCORE_ENVIRONMENT=Development dotnet apps/backend/bin/Release/net11.0/OrderTracker.dll --contentRoot "$GITHUB_WORKSPACE/apps/backend" --urls http://127.0.0.1:5065 &
+          api_pid=$!
+          trap 'kill "$api_pid" 2>/dev/null || true; wait "$api_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..60}; do
+            if curl --fail --silent http://127.0.0.1:5065/health; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:5065/health
+          npm ci --prefix scripts
+          API_BASE_URL=http://127.0.0.1:5065 npm run smoke --prefix scripts
+          npm ci --prefix apps/mobile
+          EXPO_PUBLIC_API_URL=http://127.0.0.1:5065 npm run smoke:hub --prefix apps/mobile
+
+      - name: Check SignalR smoke script dependencies
+        run: npm audit --prefix scripts --audit-level=critical
+
+      - name: Check NuGet vulnerabilities
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/nuget-vulnerabilities.json"
+          dotnet package list \
+            --project apps/backend/OrderTracker.sln \
+            --vulnerable \
+            --include-transitive \
+            --no-restore \
+            --format json \
+            --output-version 1 > "$report"
+
+          cat "$report"
+          vulnerability_count=$(jq '[.. | objects | .vulnerabilities? // empty | .[]] | length' "$report")
+          if (( vulnerability_count > 0 )); then
+            echo "Found $vulnerability_count vulnerable NuGet package reference(s)."
+            exit 1
+          fi
+
+  mobile:
+    name: Mobile quality and security
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+    env:
+      EXPO_PUBLIC_API_URL: http://localhost:5065
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/mobile/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint mobile
+        run: npm run lint
+
+      - name: Check TypeScript
+        run: npx tsc --noEmit
+
+      - name: Check Expo project
+        run: npx expo-doctor
+
+      - name: Build iOS bundle
+        run: npx expo export --platform ios --output-dir "$RUNNER_TEMP/expo-ios"
+
+      - name: Build Android bundle
+        run: npx expo export --platform android --output-dir "$RUNNER_TEMP/expo-android"
+
+      # The current Expo SDK tree has upstream high/moderate advisories whose
+      # automated fix downgrades Expo. Report all findings and block criticals.
+      - name: Check npm vulnerabilities
+        run: npm audit --audit-level=critical
+
+  infrastructure:
+    name: Bicep quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Build Bicep template
+        run: az bicep build --file infra/main.bicep --outfile "$RUNNER_TEMP/main.json"
+
+      - name: Build Bicep parameters
+        shell: bash
+        run: |
+          for environment in dev staging prod; do
+            az bicep build-params \
+              --file "infra/$environment.bicepparam" \
+              --outfile "$RUNNER_TEMP/$environment.json"
+          done

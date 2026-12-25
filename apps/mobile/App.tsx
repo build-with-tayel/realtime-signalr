@@ -8,10 +8,12 @@ import {
   Text,
 } from 'react-native';
 import { OrderList } from './src/components/OrderList';
+import { ConnectionBadge } from './src/components/ConnectionBadge';
 import { config } from './src/config';
 import { useOrderHub } from './src/hooks/useOrderHub';
 import { createOrder } from './src/services/orders';
 import type { Order } from './src/types/orders';
+import { applyOrderUpdate } from './src/services/orderUpdates';
 
 export default function App() {
   const [orders, setOrders] = useState<Order[]>([]);
@@ -19,14 +21,10 @@ export default function App() {
   const [createError, setCreateError] = useState<string | null>(null);
 
   const updateOrder = useCallback((updated: Order) => {
-    setOrders((current) =>
-      current.map((order) =>
-        order.id === updated.id && updated.version > order.version ? updated : order,
-      ),
-    );
+    setOrders((current) => applyOrderUpdate(current, updated));
   }, []);
 
-  const { connection, error: hubError, activeCount } = useOrderHub(orders, updateOrder);
+  const { connection, error: hubError, activeCount, subscriptionCount } = useOrderHub(orders, updateOrder);
 
   const handleCreateOrder = async () => {
     setIsCreating(true);
@@ -74,9 +72,11 @@ export default function App() {
       </Pressable>
 
       {createError ? <Text style={styles.error}>{createError}</Text> : null}
-      <Text accessibilityLiveRegion="polite" style={styles.apiUrl}>
-        SignalR: {connection} · {activeCount} active orders
-      </Text>
+      <ConnectionBadge
+        connection={connection}
+        activeCount={activeCount}
+        subscriptionCount={subscriptionCount}
+      />
       {hubError ? <Text style={styles.error}>{hubError}</Text> : null}
       <OrderList orders={orders} />
     </ScrollView>

@@ -1,0 +1,136 @@
+name: Reusable environment deployment
+
+on:
+  workflow_call:
+    inputs:
+      environment-name:
+        description: GitHub and Azure environment to deploy
+        required: true
+        type: string
+      parameter-file:
+        description: Bicep parameter file for the environment
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.environment-name }}
+    runs-on: ubuntu-latest
+    if: ${{ vars.ENABLE_AZURE_DEPLOYMENT == 'true' && github.ref == format('refs/heads/{0}', inputs.environment-name) }}
+    environment: ${{ inputs.environment-name }}
+    concurrency:
+      group: deploy-${{ inputs.environment-name }}
+      cancel-in-progress: false
+    env:
+      DEPLOY_ENVIRONMENT: ${{ inputs.environment-name }}
+      PARAMETER_FILE: ${{ inputs.parameter-file }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Validate environment inputs
+        shell: bash
+        run: |
+          case "$DEPLOY_ENVIRONMENT" in dev|staging|prod) ;; *) exit 1 ;; esac
+          test "$PARAMETER_FILE" = "infra/$DEPLOY_ENVIRONMENT.bicepparam"
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Restore, build, and test backend
+        run: |
+          dotnet restore apps/backend/OrderTracker.sln
+          dotnet build apps/backend/OrderTracker.sln --configuration Release --no-restore
+          dotnet test apps/backend/OrderTracker.sln --configuration Release --no-build
+
+      - name: Publish backend
+        run: dotnet publish apps/backend/OrderTracker.csproj --configuration Release --no-build --output "$RUNNER_TEMP/backend"
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/mobile/package-lock.json
+
+      - name: Sign in to Azure with OIDC
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Preview infrastructure changes
+        run: |
+          az deployment sub what-if \
+            --name "deploy-$DEPLOY_ENVIRONMENT-$GITHUB_RUN_ID" \
+            --location eastus2 \
+            --parameters "$PARAMETER_FILE"
+
+      - name: Deploy infrastructure
+        id: infrastructure
+        shell: bash
+        run: |
+          outputs=$(az deployment sub create \
+            --name "deploy-$DEPLOY_ENVIRONMENT-$GITHUB_RUN_ID" \
+            --location eastus2 \
+            --parameters "$PARAMETER_FILE" \
+            --query properties.outputs \
+            --output json)
+
+          echo "app-name=$(jq -r '.appServiceName.value' <<< "$outputs")" >> "$GITHUB_OUTPUT"
+          echo "app-url=$(jq -r '.appServiceUrl.value' <<< "$outputs")" >> "$GITHUB_OUTPUT"
+          echo "resource-group=$(jq -r '.resourceGroupName.value' <<< "$outputs")" >> "$GITHUB_OUTPUT"
+          echo "hub-url=$(jq -r '.signalRHubUrl.value' <<< "$outputs")" >> "$GITHUB_OUTPUT"
+
+      - name: Build mobile bundles
+        working-directory: apps/mobile
+        env:
+          EXPO_PUBLIC_API_URL: ${{ steps.infrastructure.outputs.app-url }}
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npx expo export --platform ios --output-dir "$RUNNER_TEMP/expo-ios"
+          npx expo export --platform android --output-dir "$RUNNER_TEMP/expo-android"
+
+      - name: Create deployment package
+        working-directory: ${{ runner.temp }}/backend
+        run: zip -r "$RUNNER_TEMP/backend.zip" .
+
+      - name: Deploy backend
+        run: |
+          az webapp deploy \
+            --resource-group "${{ steps.infrastructure.outputs.resource-group }}" \
+            --name "${{ steps.infrastructure.outputs.app-name }}" \
+            --src-path "$RUNNER_TEMP/backend.zip" \
+            --type zip \
+            --clean true \
+            --restart true
+
+      - name: Smoke test deployed SignalR API
+        env:
+          API_URL: ${{ steps.infrastructure.outputs.app-url }}
+        shell: bash
+        run: |
+          for attempt in {1..60}; do
+            if curl --fail --silent "$API_URL/health"; then
+              break
+            fi
+            sleep 5
+          done
+          curl --fail --silent "$API_URL/health"
+          npm ci --prefix scripts
+          API_BASE_URL="$API_URL" npm run smoke --prefix scripts
+
+      - name: Write deployment summary
+        run: |
+          echo "### ${{ inputs.environment-name }} deployment" >> "$GITHUB_STEP_SUMMARY"
+          echo "- API: ${{ steps.infrastructure.outputs.app-url }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- SignalR: ${{ steps.infrastructure.outputs.hub-url }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Resource group: ${{ steps.infrastructure.outputs.resource-group }}" >> "$GITHUB_STEP_SUMMARY"

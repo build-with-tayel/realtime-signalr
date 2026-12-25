@@ -88,3 +88,47 @@ npx expo start
 The default URL in the example file is for the iOS simulator. For Android emulators use `http://10.0.2.2:5065`. For physical devices use the backend computer's LAN IP and bind the backend to a reachable interface.
 
 Create an order in the app and advance it in Swagger to observe its status and progress.
+
+## Mobile verification
+
+The connection badge reports the live hub connection and the number of subscribed groups versus active orders. After the final order is delivered the badge returns to Idle, with zero connections and groups.
+
+Run the mobile client's progress and reconnection smoke check against a local backend:
+
+```bash
+npm ci --prefix apps/mobile
+EXPO_PUBLIC_API_URL=http://127.0.0.1:5065 npm run smoke:hub --prefix apps/mobile
+```
+
+This checks the actual subscription service and versioned order update logic, including a forced transport interruption, rejoining and final cleanup.
+
+## Azure infrastructure
+
+The subscription-scoped Bicep template in `infra/main.bicep` creates separate resource groups for dev, staging and prod in East US 2. Each environment has a single-instance Linux App Service plan (B1), a .NET 11 web app with WebSockets and session affinity enabled, and workspace-based Application Insights with Log Analytics. The deployment outputs the API and SignalR hub URLs.
+
+This demo keeps orders and groups in memory in one application instance. Scaling across instances requires shared order state and an appropriate SignalR scale-out mechanism. See the [SignalR hosting and scaling documentation](https://learn.microsoft.com/en-us/aspnet/core/signalr/scale).
+
+Validate the infrastructure locally:
+
+```bash
+az bicep build --file infra/main.bicep
+for environment in dev staging prod; do
+  az bicep build-params --file "infra/$environment.bicepparam"
+done
+```
+
+When Azure access is configured, preview changes with:
+
+```bash
+az deployment sub what-if --location eastus2 --parameters infra/dev.bicepparam
+```
+
+## CI/CD
+
+Pull requests follow the promotion path feature branch → dev → staging → prod. GitHub Actions checks PR metadata, promotion path, backend restore/format/build/tests, SignalR smoke tests, mobile lint/typecheck/Expo Doctor/bundles, dependency vulnerabilities and Bicep compilation. Mobile and script npm audits report all advisories and fail on critical findings; the NuGet audit fails on any reported vulnerable dependency.
+
+Automatic Azure environment deployment is disabled. The infrastructure templates and reusable deployment workflow are available for later use. The dev, staging and prod workflow entry points have a `.yml.disabled` extension.
+
+For a future deployment, configure a GitHub environment for each target and a federated Azure identity with the subject `repo:build-with-tayel/realtime-signalr:environment:<environment>`. Set the environment variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` to the corresponding identity details. The identity needs access to create the subscription-scoped resources and deploy the web app. The workflow uses OpenID Connect with `id-token: write`; see [Azure's GitHub Actions deployment documentation](https://learn.microsoft.com/en-us/azure/app-service/deploy-github-actions).
+
+To enable deployment intentionally, set the repository variable `ENABLE_AZURE_DEPLOYMENT` to `true` and restore the appropriate workflow entry point to a `.yml` extension. The workflow validates the environment, builds and publishes the API, previews and deploys Bicep, builds mobile bundles using the deployed API URL, deploys the backend and runs the SignalR smoke script.
