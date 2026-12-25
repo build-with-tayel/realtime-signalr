@@ -112,7 +112,7 @@ jobs:
           done
           curl --fail --silent http://127.0.0.1:5065/health
           npm ci --prefix scripts
-          API_BASE_URL=http://127.0.0.1:5065 npm run smoke --prefix scripts
+          DEPLOY_ENVIRONMENT=dev API_BASE_URL=http://127.0.0.1:5065 npm run smoke --prefix scripts
           npm ci --prefix apps/mobile
           EXPO_PUBLIC_API_URL=http://127.0.0.1:5065 npm run smoke:hub --prefix apps/mobile
 

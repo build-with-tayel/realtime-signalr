@@ -2,6 +2,25 @@
 
 Phase 05 of the real-time order tracking educational series explores ASP.NET Core SignalR, order-specific groups and automatic reconnection.
 
+## Architecture
+
+The app maintains one SignalR connection for all active orders. HTTP commands update the order store, and the typed hub context broadcasts the new snapshot to the corresponding group.
+
+```mermaid
+flowchart LR
+    Mobile["Expo mobile app"] -->|"POST /orders"| API["Order endpoints"]
+    Swagger["Swagger"] -->|"POST /orders/{id}/advance"| API
+    API --> Store["In-memory order store"]
+    API -->|"IHubContext"| Hub["OrderHub"]
+    Mobile <-->|"SignalR /hubs/orders"| Hub
+    Hub --> G1["order:ORD-0001"]
+    Hub --> G2["order:ORD-0002"]
+    G1 -->|"OrderStatusChanged"| Mobile
+    G2 -->|"OrderStatusChanged"| Mobile
+```
+
+Read the [architecture decision record](docs/adr-001-use-signalr.md).
+
 ## Backend
 
 Requires .NET SDK 11.0.101 or a compatible patch version.
@@ -47,6 +66,34 @@ Connect to `http://localhost:5065/hubs/orders` using a SignalR client.
 
 Register the event handler before joining. After reconnecting, invoke JoinOrder again to restore the subscription and read the current snapshot. Compare version numbers when applying snapshots because concurrent advances and the join response can arrive out of order. Delivered orders do not advance or trigger further events. Order state is stored in memory.
 
+### Order update sequence
+
+```mermaid
+sequenceDiagram
+    participant App as Expo app
+    participant API as HTTP endpoints
+    participant Hub as SignalR hub
+    participant Store as Order store
+    participant Swagger
+
+    App->>API: POST /orders
+    API->>Store: Create order
+    API-->>App: 201 Created, version 0
+    App->>Hub: SignalR negotiate and connect
+    App->>Hub: JoinOrder(orderId)
+    Hub->>Store: Read current order
+    Hub-->>App: Current snapshot
+    Swagger->>API: POST /orders/id/advance
+    API->>Store: Advance order and version
+    API->>Hub: Broadcast to order group
+    Hub-->>App: OrderStatusChanged(order)
+    API-->>Swagger: 200 OK
+    App->>App: Apply newer snapshot
+    Note over App,Hub: Repeat until Delivered, then leave or close
+```
+
+On reconnection, the app joins every active group again and receives its current snapshot. If an update arrives while a join completes, version comparison prevents a stale response replacing newer state.
+
 ### Verify through Swagger
 
 1. Start the backend and open Swagger.
@@ -61,8 +108,7 @@ npm ci --prefix scripts
 npm run smoke --prefix scripts
 ```
 
-Set `API_BASE_URL` to use a different backend address. The script checks real hub subscriptions, event isolation, order lifecycle, leave/rejoin and reconnect snapshots.
-
+Set `API_BASE_URL` to use a different backend address. Set `DEPLOY_ENVIRONMENT` to `dev`, `staging` or `prod` to also verify environment-specific Swagger and OpenAPI visibility. The script checks real hub subscriptions, event isolation, order lifecycle, leave/rejoin and reconnect snapshots.
 
 ## Backend tests
 
@@ -102,6 +148,49 @@ EXPO_PUBLIC_API_URL=http://127.0.0.1:5065 npm run smoke:hub --prefix apps/mobile
 
 This checks the actual subscription service and versioned order update logic, including a forced transport interruption, rejoining and final cleanup.
 
+## Demo walkthrough
+
+1. Start the API and mobile app using the commands above. Open Swagger at `http://localhost:5065/swagger`.
+2. Create two orders on the mobile app. The badge should show Connected, one connection and two subscribed groups.
+3. Copy the first order's ID from its card. In Swagger, expand `POST /orders/{id}/advance`, select **Try it out**, enter the ID and execute.
+4. Observe that only the first card changes to Preparing and version 1. Advance it to On the way and Delivered. Its group count drops while the second order remains active.
+5. Advance the second order through all remaining statuses. When it reaches Delivered, the badge returns to Idle with zero connections and groups.
+6. Run the mobile hub smoke check to demonstrate forced transport interruption and recovery of a missed status update without restarting the backend.
+
+## Trade-offs and comparison
+
+| Approach | Idle transport behavior in these demos | Update delivery | Application responsibility |
+|---|---|---|---|
+| Short polling | 30 HTTP requests/min per active order (2-second interval) | Next poll | Interval, conditional requests and version checks |
+| Long polling | About 2.4 completed waits/min per unchanged order (25-second timeout) | Held request completes on change | Wait lifecycle, cancellation and version checks |
+| SSE | Persistent HTTP event stream per active order | Server pushes an event | Stream parsing, event identity and reconnect |
+| Raw WebSockets | One socket per active order in Phase 04 | Bidirectional messages | Message protocol, subscription routing, queue and reconnect |
+| SignalR | One logical connection per active mobile app and one group per active order | Typed hub event | Group membership, order versions, authorization and recovery |
+
+These rates are illustrative idle workloads, excluding setup requests, heartbeats, updates and reconnects. With 1,000 clients tracking three orders each, the short-polling demo would send about 1,500 requests/second. The raw WebSockets demo would hold 3,000 sockets. SignalR's shared connection design uses 1,000 logical connections and 3,000 group memberships; the selected transport determines the underlying connections and requests.
+
+### SignalR benefits and operational costs
+
+- Transport negotiation selects WebSockets when available and can fall back to other supported transports, including Server-Sent Events and long polling. The actual choice depends on the client and connection path.
+- The server exposes named hub methods and typed client callbacks; JSON serialization and transport framing are handled by SignalR.
+- Persistent connections and group membership consume server resources. SignalR's transport and hub buffers provide flow control, but an overloaded or slow client still needs operational limits and monitoring.
+- The JavaScript client's default automatic reconnect delays are 0, 2, 10 and 30 seconds. The demo retries initial connection and subscription failures every three seconds. Rejoining restores the newest snapshot; the app does not replay intermediate missed versions.
+- Order state is process-local. Restarting the API clears orders. For horizontal scaling, share order state, configure appropriate affinity and event routing, and consider a Redis backplane or Azure SignalR Service. Group membership is a routing mechanism; production applications must authenticate users and authorize each order subscription.
+
+See [SignalR client reconnect guidance](https://learn.microsoft.com/en-us/aspnet/core/signalr/javascript-client), [configuration](https://learn.microsoft.com/en-us/aspnet/core/signalr/configuration), and [hosting and scaling](https://learn.microsoft.com/en-us/aspnet/core/signalr/scale).
+
+## Video recording
+
+| Scene | Show |
+|---|---|
+| Setup | Backend terminal, Swagger, and the iOS simulator side by side. |
+| Create | Two order cards, one SignalR connection and two groups. |
+| Advance | Execute the first order's advance endpoint; point out the changed status, version and progress bar. |
+| Group isolation | Show the second card remaining at Placed and the matching order-group broadcast log. |
+| Reconnect | Run the mobile hub smoke script; explain the temporary transport interruption, rejoining and missed snapshot recovery. |
+| Complete | Finish both orders; watch the group count fall and the connection badge return to Idle. |
+| Trade-offs | Compare one shared SignalR connection with the previous demos and show the typed hub contract. |
+
 ## Azure infrastructure
 
 The subscription-scoped Bicep template in `infra/main.bicep` creates separate resource groups for dev, staging and prod in East US 2. Each environment has a single-instance Linux App Service plan (B1), a .NET 11 web app with WebSockets and session affinity enabled, and workspace-based Application Insights with Log Analytics. The deployment outputs the API and SignalR hub URLs.
@@ -132,3 +221,7 @@ Automatic Azure environment deployment is disabled. The infrastructure templates
 For a future deployment, configure a GitHub environment for each target and a federated Azure identity with the subject `repo:build-with-tayel/realtime-signalr:environment:<environment>`. Set the environment variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` to the corresponding identity details. The identity needs access to create the subscription-scoped resources and deploy the web app. The workflow uses OpenID Connect with `id-token: write`; see [Azure's GitHub Actions deployment documentation](https://learn.microsoft.com/en-us/azure/app-service/deploy-github-actions).
 
 To enable deployment intentionally, set the repository variable `ENABLE_AZURE_DEPLOYMENT` to `true` and restore the appropriate workflow entry point to a `.yml` extension. The workflow validates the environment, builds and publishes the API, previews and deploys Bicep, builds mobile bundles using the deployed API URL, deploys the backend and runs the SignalR smoke script.
+
+## License
+
+[MIT](LICENSE) © 2026 Ahmed Tayel.
