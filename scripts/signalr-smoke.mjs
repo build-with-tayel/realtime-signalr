@@ -32,11 +32,36 @@ async function waitForEvent(events, version) {
   throw new Error(`Timed out waiting for version ${version}`);
 }
 
+const environment = process.env.DEPLOY_ENVIRONMENT;
+if (environment && !["dev", "staging", "prod"].includes(environment)) {
+  throw new Error(`Unsupported DEPLOY_ENVIRONMENT: ${environment}`);
+}
+
+async function verifyDocumentation() {
+  if (!environment) return;
+  const expectedStatus = environment === "prod" ? 404 : 200;
+  for (const path of ["/swagger/index.html", "/openapi/v1.json"]) {
+    const response = await fetch(baseUrl + path, { signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, expectedStatus, path);
+    if (expectedStatus === 200 && path.endsWith(".json")) {
+      const document = await response.json();
+      assert.ok(document.paths["/hubs/orders"], "Hub path is documented");
+      assert.ok(document.info.description.includes("JoinOrder"), "Hub methods are documented");
+    }
+  }
+}
+
+const deadline = setTimeout(() => {
+  console.error("SignalR smoke test exceeded 90 seconds.");
+  process.exit(1);
+}, 90_000);
+
 const first = connect();
 const second = connect();
 
 try {
   assert.equal((await request("/health")).status, "Healthy");
+  await verifyDocumentation();
   const order = await request("/orders", "POST", 201);
   const other = await request("/orders", "POST", 201);
   assert.equal(order.status, "Placed");
@@ -76,4 +101,5 @@ try {
   console.log("SignalR smoke passed: lifecycle, group isolation, leave/rejoin, terminal state and reconnect snapshot.");
 } finally {
   await Promise.allSettled([first.connection.stop(), second.connection.stop()]);
+  clearTimeout(deadline);
 }
