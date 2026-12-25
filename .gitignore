@@ -4,3 +4,4 @@ TestResults/
 .DS_Store
 *.user
 *.suo
+node_modules/

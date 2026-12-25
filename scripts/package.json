@@ -1,0 +1,12 @@
+{
+  "name": "signalr-demo-scripts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node signalr-smoke.mjs"
+  },
+  "dependencies": {
+    "@microsoft/signalr": "11.0.0"
+  }
+}
