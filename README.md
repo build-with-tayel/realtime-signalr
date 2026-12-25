@@ -62,3 +62,29 @@ npm run smoke --prefix scripts
 ```
 
 Set `API_BASE_URL` to use a different backend address. The script checks real hub subscriptions, event isolation, order lifecycle, leave/rejoin and reconnect snapshots.
+
+
+## Backend tests
+
+```bash
+dotnet test apps/backend/OrderTracker.sln
+```
+
+The xUnit tests cover the order lifecycle, concurrent advances, missing orders, group isolation and rejoining after a new connection. The integration tests use the SignalR .NET client with the in-process test server.
+
+## Mobile
+
+The Expo SDK 58 TypeScript app uses a single SignalR connection for the active orders on the screen. Each order has its own group subscription. The app registers its event handler before joining, applies newer order versions and rejoins its active groups after reconnecting. Delivered orders leave their groups; when all orders are delivered, the app closes the connection.
+
+From the repository root:
+
+```bash
+cd apps/mobile
+npm ci
+cp .env.example .env.local
+npx expo start
+```
+
+The default URL in the example file is for the iOS simulator. For Android emulators use `http://10.0.2.2:5065`. For physical devices use the backend computer's LAN IP and bind the backend to a reachable interface.
+
+Create an order in the app and advance it in Swagger to observe its status and progress.
