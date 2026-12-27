@@ -2,6 +2,21 @@
 
 Phase 05 of the real-time order tracking educational series explores ASP.NET Core SignalR, order-specific groups and automatic reconnection.
 
+ASP.NET Core SignalR is a high-level real-time messaging library that provides a hub protocol over several transports. It prefers WebSockets during transport negotiation and can fall back to Server-Sent Events or long polling when supported by the client, server and network.
+
+## Real-time series
+
+Follow the same order-tracking demo across eight techniques.
+
+- [01 · Short polling](https://github.com/build-with-tayel/realtime-short-polling/blob/dev/README.md)
+- [02 · Long polling](https://github.com/build-with-tayel/realtime-long-polling/blob/dev/README.md)
+- [03 · Server-Sent Events](https://github.com/build-with-tayel/realtime-sse/blob/dev/README.md)
+- [04 · WebSockets](https://github.com/build-with-tayel/realtime-websockets/blob/dev/README.md)
+- **05 · SignalR (current)**
+- [06 · Azure Web PubSub](https://github.com/build-with-tayel/realtime-managed-pubsub/blob/dev/README.md)
+- [07 · gRPC streaming](https://github.com/build-with-tayel/realtime-gRPC/blob/dev/README.md)
+- [08 · WebTransport](https://github.com/build-with-tayel/realtime-web-transport/blob/dev/README.md)
+
 ## Architecture
 
 The app maintains one SignalR connection for all active orders. HTTP commands update the order store, and the typed hub context broadcasts the new snapshot to the corresponding group.
@@ -159,6 +174,28 @@ This checks the actual subscription service and versioned order update logic, in
 
 ## Trade-offs and comparison
 
+### Pros
+
+| Advantage | What it means |
+|---|---|
+| Automatic transport negotiation | SignalR selects a compatible transport and can fall back to SSE or long polling when WebSockets are unavailable. |
+| High-level hub abstraction | Named remote method calls, broadcasting, groups and user targeting simplify message routing and connection management. |
+| Reconnection support | Compatible clients can enable automatic reconnection. Optional stateful reconnect buffers and acknowledges messages to recover from brief interruptions when enabled on both endpoints. [Configuration](https://learn.microsoft.com/en-us/aspnet/core/signalr/configuration) |
+| ASP.NET Core integration | Hubs integrate with authentication, authorization, dependency injection and logging. JSON is the default serialization format, with MessagePack available for compatible clients. |
+| Managed scaling | Azure SignalR Service can handle persistent client connections and message fan-out, reducing the connection-management burden on application servers. [Hosting and scaling](https://learn.microsoft.com/en-us/aspnet/core/signalr/scale) |
+
+### Cons
+
+| Disadvantage | What it means |
+|---|---|
+| Server framework dependency | The ASP.NET Core server implementation ties the hub layer to .NET. Client support includes .NET, JavaScript, Java and Swift, with feature availability varying by platform. Other languages may require community libraries. [Client feature support](https://learn.microsoft.com/en-us/aspnet/core/signalr/client-features) |
+| Additional protocol overhead | Negotiation, hub message framing, serialization and routing add work relative to a minimal raw WebSocket implementation. |
+| Stateful scale-out | Persistent connections and buffers consume server resources. Multi-instance deployments generally require session affinity and a backplane such as Redis, or Azure SignalR Service. Redis fan-out capacity and network latency need monitoring. [Hosting and scaling](https://learn.microsoft.com/en-us/aspnet/core/signalr/scale) |
+| Limited message recovery | Automatic reconnect restores connectivity. Stateful reconnect can recover buffered messages during brief interruptions. Durable delivery, replay across server restarts and application-level ordering require persistent storage and explicit recovery logic. |
+| Regional deployment and observability | Multi-region routing and failover require infrastructure design. SignalR provides logging, metrics and tracing, while transport selection, reconnect behavior and end-to-end delivery latency may require additional instrumentation. [Diagnostics](https://learn.microsoft.com/en-us/aspnet/core/signalr/diagnostics) |
+
+### Connection count versus application responsibility
+
 | Approach | Idle transport behavior in these demos | Update delivery | Application responsibility |
 |---|---|---|---|
 | Short polling | 30 HTTP requests/min per active order (2-second interval) | Next poll | Interval, conditional requests and version checks |
@@ -169,15 +206,21 @@ This checks the actual subscription service and versioned order update logic, in
 
 These rates are illustrative idle workloads, excluding setup requests, heartbeats, updates and reconnects. With 1,000 clients tracking three orders each, the short-polling demo would send about 1,500 requests/second. The raw WebSockets demo would hold 3,000 sockets. SignalR's shared connection design uses 1,000 logical connections and 3,000 group memberships; the selected transport determines the underlying connections and requests.
 
-### SignalR benefits and operational costs
+### How this demo handles reconnection and scaling
 
-- Transport negotiation selects WebSockets when available and can fall back to other supported transports, including Server-Sent Events and long polling. The actual choice depends on the client and connection path.
-- The server exposes named hub methods and typed client callbacks; JSON serialization and transport framing are handled by SignalR.
-- Persistent connections and group membership consume server resources. SignalR's transport and hub buffers provide flow control, but an overloaded or slow client still needs operational limits and monitoring.
-- The JavaScript client's default automatic reconnect delays are 0, 2, 10 and 30 seconds. The demo retries initial connection and subscription failures every three seconds. Rejoining restores the newest snapshot; the app does not replay intermediate missed versions.
-- Order state is process-local. Restarting the API clears orders. For horizontal scaling, share order state, configure appropriate affinity and event routing, and consider a Redis backplane or Azure SignalR Service. Group membership is a routing mechanism; production applications must authenticate users and authorize each order subscription.
+- The JavaScript client's default automatic reconnect delays are 0, 2, 10 and 30 seconds. The demo retries initial connection and subscription failures every three seconds. Rejoining restores the newest snapshot. Intermediate missed versions are skipped.
+- Persistent connections and group membership consume server resources. Transport and hub buffers provide flow control, and slow clients require operational limits and monitoring.
+- Order state is process-local. Restarting the API clears orders. Horizontal scaling requires shared order state and appropriate event routing. Production applications must authenticate users and authorize each order subscription.
 
-See [SignalR client reconnect guidance](https://learn.microsoft.com/en-us/aspnet/core/signalr/javascript-client), [configuration](https://learn.microsoft.com/en-us/aspnet/core/signalr/configuration), and [hosting and scaling](https://learn.microsoft.com/en-us/aspnet/core/signalr/scale).
+See [SignalR client reconnect guidance](https://learn.microsoft.com/en-us/aspnet/core/signalr/javascript-client).
+
+### When to use SignalR
+
+- Chat applications, live dashboards, notifications and collaborative features in ASP.NET Core.
+- Applications that benefit from shared connections, targeted groups and transport fallback.
+- Teams that want built-in hub abstractions and optional managed connection scaling.
+
+Choose [raw WebSockets](https://github.com/build-with-tayel/realtime-websockets/blob/dev/README.md) for minimal custom framing or broader protocol interoperability. Consider [managed pub/sub](https://github.com/build-with-tayel/realtime-managed-pubsub/blob/dev/README.md) when connection management and fan-out should be handled by a managed service. For durable delivery and replay, use a persistent message broker or event log alongside the selected real-time transport.
 
 ## Video recording
 
